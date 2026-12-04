@@ -315,6 +315,489 @@ function solvePuzzle(
   return fallback;
 }
 
+// ---- Large puzzles: cavity belief propagation + exact search + repair ----
+// Each cell sits in exactly two line factors (its row and column), so the
+// cavity message into a line is simply the message from the perpendicular
+// line. Weighted line DP gives exact factor marginals; beliefs then fix
+// confident cells and an exact DFS finishes the rest. If that fails, a
+// deterministic min-conflicts repair returns the best grid found.
+
+type BPBuf = {
+  F: Float64Array;
+  G: Float64Array;
+  diff: Float64Array;
+  r: Float64Array;
+  p: Float64Array;
+  fx: Int8Array;
+};
+
+function makeBPBuf(maxN: number, maxK: number): BPBuf {
+  return {
+    F: new Float64Array((maxK + 2) * (maxN + 1)),
+    G: new Float64Array((maxK + 2) * (maxN + 1)),
+    diff: new Float64Array(maxN + 1),
+    r: new Float64Array(maxN),
+    p: new Float64Array(maxN),
+    fx: new Int8Array(maxN),
+  };
+}
+
+// Weighted line marginals -> cavity messages (own cavity divided out).
+// Returns null on contradiction. With neutral cavity p=0.5 the messages
+// are exactly 0/1 on forced cells, which the exact propagator relies on.
+function lineMessages(
+  clue: number[],
+  p: Float64Array,
+  fixed: Int8Array,
+  n: number,
+  buf: BPBuf,
+): Float64Array | null {
+  const { F, G, diff, r } = buf;
+  const k = clue.length;
+  const stride = n + 1;
+  const prefFixed0 = new Int16Array(n + 1);
+  for (let i = 0; i < n; i++) {
+    let v = p[i] / (1 - p[i]);
+    if (v > 64) v = 64;
+    else if (v < 1 / 64) v = 1 / 64;
+    r[i] = v;
+    prefFixed0[i + 1] = prefFixed0[i] + (fixed[i] === 0 ? 1 : 0);
+  }
+  const emptyOk = (i: number) => fixed[i] !== 1;
+  const fillOk = (s: number, e: number) => prefFixed0[e] - prefFixed0[s] === 0;
+  F[0] = 1;
+  for (let i = 1; i <= n; i++) F[i] = emptyOk(i - 1) ? F[i - 1] : 0;
+  for (let b = 1; b <= k; b++) {
+    const len = clue[b - 1];
+    const base = b * stride;
+    const prev = (b - 1) * stride;
+    F[base] = 0;
+    let prod = 1;
+    for (let i = 0; i < len && i < n; i++) prod *= r[i];
+    for (let i = 1; i <= n; i++) {
+      let val = emptyOk(i - 1) ? F[base + i - 1] : 0;
+      const s = i - len;
+      if (s >= 0) {
+        if (s > 0) prod = (prod / r[s - 1]) * r[i - 1];
+        if (fillOk(s, i)) {
+          const left =
+            s === 0 ? (b === 1 ? 1 : 0) : emptyOk(s - 1) ? F[prev + s - 1] : 0;
+          if (left) val += left * prod;
+        }
+      }
+      F[base + i] = val;
+    }
+  }
+  if (!F[k * stride + n]) return null;
+  const kbase = k * stride;
+  G[kbase + n] = 1;
+  for (let i = n - 1; i >= 0; i--)
+    G[kbase + i] = emptyOk(i) ? G[kbase + i + 1] : 0;
+  for (let b = k - 1; b >= 0; b--) {
+    const len = clue[b];
+    const base = b * stride;
+    const next = (b + 1) * stride;
+    G[base + n] = 0;
+    let prod = 1;
+    for (let i = n - len; i < n; i++) if (i >= 0) prod *= r[i];
+    for (let i = n - 1; i >= 0; i--) {
+      let val = emptyOk(i) ? G[base + i + 1] : 0;
+      const e = i + len;
+      if (e <= n) {
+        if (e < n) prod = (prod / r[e]) * r[i];
+        if (fillOk(i, e)) {
+          const right =
+            e === n ? (b === k - 1 ? 1 : 0) : emptyOk(e) ? G[next + e + 1] : 0;
+          if (right) val += prod * right;
+        }
+      }
+      G[base + i] = val;
+    }
+  }
+  for (let j = 0; j <= n; j++) diff[j] = 0;
+  for (let b = 0; b < k; b++) {
+    const len = clue[b];
+    let prod = 1;
+    for (let i = 0; i < len && i < n; i++) prod *= r[i];
+    for (let s = 0; s + len <= n; s++) {
+      const e = s + len;
+      if (s > 0) prod = (prod / r[s - 1]) * r[e - 1];
+      if (!fillOk(s, e)) continue;
+      const left =
+        s === 0 ? (b === 0 ? 1 : 0) : emptyOk(s - 1) ? F[b * stride + s - 1] : 0;
+      if (!left) continue;
+      const right =
+        e === n
+          ? b === k - 1
+            ? 1
+            : 0
+          : emptyOk(e)
+            ? G[(b + 1) * stride + e + 1]
+            : 0;
+      if (!right) continue;
+      const w = left * prod * right;
+      diff[s] += w;
+      diff[e] -= w;
+    }
+  }
+  const out = new Float64Array(n);
+  let run = 0;
+  for (let j = 0; j < n; j++) {
+    run += diff[j];
+    if (fixed[j] !== -1) {
+      out[j] = fixed[j];
+      continue;
+    }
+    let me = 0;
+    if (emptyOk(j))
+      for (let b = 0; b <= k; b++)
+        me += F[b * stride + j] * G[b * stride + j + 1];
+    const mf = run;
+    if (mf <= 0 && me <= 0) return null;
+    if (mf <= 0) {
+      out[j] = 0;
+      continue;
+    }
+    if (me <= 0) {
+      out[j] = 1;
+      continue;
+    }
+    const odds = mf / (me * r[j]);
+    out[j] = odds / (1 + odds);
+  }
+  return out;
+}
+
+function bpBelief(
+  W: number,
+  H: number,
+  rowClues: number[][],
+  colClues: number[][],
+  buf: BPBuf,
+): Float64Array | null {
+  const fixed = new Int8Array(W * H).fill(-1);
+  const R = new Float64Array(W * H).fill(0.5);
+  const C = new Float64Array(W * H).fill(0.5);
+  const damping = 0.3;
+  let maxChange = 1;
+  for (let it = 0; it < 120 && maxChange > 1e-7; it++) {
+    maxChange = 0;
+    for (let row = 0; row < H; row++) {
+      for (let c = 0; c < W; c++) {
+        buf.p[c] = C[row * W + c];
+        buf.fx[c] = fixed[row * W + c];
+      }
+      const m = lineMessages(rowClues[row], buf.p, buf.fx, W, buf);
+      if (!m) return null;
+      for (let c = 0; c < W; c++) {
+        const idx = row * W + c;
+        const nv = damping * R[idx] + (1 - damping) * m[c];
+        maxChange = Math.max(maxChange, Math.abs(nv - R[idx]));
+        R[idx] = nv;
+      }
+    }
+    for (let col = 0; col < W; col++) {
+      for (let row = 0; row < H; row++) {
+        buf.p[row] = R[row * W + col];
+        buf.fx[row] = fixed[row * W + col];
+      }
+      const m = lineMessages(colClues[col], buf.p, buf.fx, H, buf);
+      if (!m) return null;
+      for (let row = 0; row < H; row++) {
+        const idx = row * W + col;
+        const nv = damping * C[idx] + (1 - damping) * m[row];
+        maxChange = Math.max(maxChange, Math.abs(nv - C[idx]));
+        C[idx] = nv;
+      }
+    }
+  }
+  const belief = new Float64Array(W * H);
+  for (let i = 0; i < W * H; i++) {
+    const a = R[i] * C[i];
+    const b = (1 - R[i]) * (1 - C[i]);
+    belief[i] = a / (a + b);
+  }
+  return belief;
+}
+
+// Exact forced-cell propagation with a seeded line queue.
+function exactPropagateQ(
+  W: number,
+  H: number,
+  rowClues: number[][],
+  colClues: number[][],
+  grid: Int8Array,
+  seedRows: number[] | null,
+  seedCols: number[] | null,
+  buf: BPBuf,
+): boolean {
+  buf.p.fill(0.5);
+  const qT: number[] = [];
+  const qI: number[] = [];
+  const inR = new Uint8Array(H);
+  const inC = new Uint8Array(W);
+  const push = (t: number, i: number) => {
+    if (t === 0 ? inR[i] : inC[i]) return;
+    if (t === 0) inR[i] = 1;
+    else inC[i] = 1;
+    qT.push(t);
+    qI.push(i);
+  };
+  if (!seedRows) for (let i = 0; i < H; i++) push(0, i);
+  else for (const i of seedRows) push(0, i);
+  if (!seedCols) for (let i = 0; i < W; i++) push(1, i);
+  else for (const i of seedCols) push(1, i);
+  for (let head = 0; head < qT.length; head++) {
+    const t = qT[head];
+    const i = qI[head];
+    if (t === 0) inR[i] = 0;
+    else inC[i] = 0;
+    const n = t === 0 ? W : H;
+    for (let j = 0; j < n; j++)
+      buf.fx[j] = t === 0 ? grid[i * W + j] : grid[j * W + i];
+    const m = lineMessages(t === 0 ? rowClues[i] : colClues[i], buf.p, buf.fx, n, buf);
+    if (!m) return false;
+    for (let j = 0; j < n; j++) {
+      const idx = t === 0 ? i * W + j : j * W + i;
+      if (grid[idx] === -1 && (m[j] === 0 || m[j] === 1)) {
+        grid[idx] = m[j];
+        push(t ^ 1, j);
+      }
+    }
+  }
+  return true;
+}
+
+function exactSearchQ(
+  W: number,
+  H: number,
+  rowClues: number[][],
+  colClues: number[][],
+  grid: Int8Array,
+  belief: Float64Array,
+  budget: number,
+  buf: BPBuf,
+): Int8Array | null {
+  let nodes = 0;
+  const dfs = (
+    g: Int8Array,
+    sr: number[] | null,
+    sc: number[] | null,
+  ): Int8Array | null => {
+    if (++nodes > budget) return null;
+    if (!exactPropagateQ(W, H, rowClues, colClues, g, sr, sc, buf)) return null;
+    let best = -1;
+    let bestScore = -1;
+    for (let i = 0; i < g.length; i++) {
+      if (g[i] !== -1) continue;
+      const s = Math.abs(belief[i] - 0.5);
+      if (s > bestScore) {
+        bestScore = s;
+        best = i;
+      }
+    }
+    if (best === -1) return g;
+    const order = belief[best] >= 0.5 ? [1, 0] : [0, 1];
+    for (const v of order) {
+      const copy = g.slice();
+      copy[best] = v;
+      const out = dfs(copy, [Math.floor(best / W)], [best % W]);
+      if (out) return out;
+      if (nodes > budget) return null;
+    }
+    return null;
+  };
+  return dfs(grid, null, null);
+}
+
+// Min-edit line costs: [cost with cell forced 0, forced 1, line minimum].
+function lineCosts(
+  clue: number[],
+  cells: Int8Array,
+  n: number,
+  buf: BPBuf,
+): [Float64Array, Float64Array, number] {
+  const { F, G } = buf;
+  const k = clue.length;
+  const stride = n + 1;
+  const INF = 1e9;
+  const prefE = new Int16Array(n + 1);
+  for (let i = 0; i < n; i++) prefE[i + 1] = prefE[i] + (1 - cells[i]);
+  F[0] = 0;
+  for (let i = 1; i <= n; i++) F[i] = F[i - 1] + cells[i - 1];
+  for (let b = 1; b <= k; b++) {
+    const len = clue[b - 1];
+    const base = b * stride;
+    const prev = (b - 1) * stride;
+    F[base] = INF;
+    for (let i = 1; i <= n; i++) {
+      let val = F[base + i - 1] + cells[i - 1];
+      const s = i - len;
+      if (s >= 0) {
+        const left =
+          s === 0 ? (b === 1 ? 0 : INF) : F[prev + s - 1] + cells[s - 1];
+        val = Math.min(val, left + (prefE[i] - prefE[s]));
+      }
+      F[base + i] = val;
+    }
+  }
+  const kbase = k * stride;
+  G[kbase + n] = 0;
+  for (let i = n - 1; i >= 0; i--) G[kbase + i] = G[kbase + i + 1] + cells[i];
+  for (let b = k - 1; b >= 0; b--) {
+    const len = clue[b];
+    const base = b * stride;
+    const next = (b + 1) * stride;
+    G[base + n] = INF;
+    for (let i = n - 1; i >= 0; i--) {
+      let val = G[base + i + 1] + cells[i];
+      const e = i + len;
+      if (e <= n) {
+        const right =
+          e === n ? (b === k - 1 ? 0 : INF) : G[next + e + 1] + cells[e];
+        val = Math.min(val, prefE[e] - prefE[i] + right);
+      }
+      G[base + i] = val;
+    }
+  }
+  const cost0 = new Float64Array(n);
+  const cost1 = new Float64Array(n).fill(INF);
+  for (let j = 0; j < n; j++) {
+    let c0 = INF;
+    for (let b = 0; b <= k; b++)
+      c0 = Math.min(c0, F[b * stride + j] + cells[j] + G[b * stride + j + 1]);
+    cost0[j] = c0;
+  }
+  for (let b = 0; b < k; b++) {
+    const len = clue[b];
+    for (let s = 0; s + len <= n; s++) {
+      const e = s + len;
+      const left =
+        s === 0 ? (b === 0 ? 0 : INF) : F[b * stride + s - 1] + cells[s - 1];
+      const right =
+        e === n ? (b === k - 1 ? 0 : INF) : G[(b + 1) * stride + e + 1] + cells[e];
+      const base = left + right + (prefE[e] - prefE[s]);
+      for (let j = s; j < e; j++) if (base < cost1[j]) cost1[j] = base;
+    }
+  }
+  return [cost0, cost1, F[k * stride + n]];
+}
+
+// Deterministic min-conflicts repair on the sum of line min-edit costs,
+// recomputing only the flipped cell's row and column each step.
+function repairGrid(
+  W: number,
+  H: number,
+  rowClues: number[][],
+  colClues: number[][],
+  grid: Int8Array,
+  maxSteps: number,
+  buf: BPBuf,
+): Int8Array {
+  let seed = 999;
+  const rand = () => {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    seed >>>= 0;
+    return seed / 4294967296;
+  };
+  const cells = new Int8Array(Math.max(W, H));
+  const rowC0: Float64Array[] = [];
+  const rowC1: Float64Array[] = [];
+  const colC0: Float64Array[] = [];
+  const colC1: Float64Array[] = [];
+  const rowMin = new Float64Array(H);
+  const colMin = new Float64Array(W);
+  const doRow = (rI: number) => {
+    for (let c = 0; c < W; c++) cells[c] = grid[rI * W + c];
+    const [c0, c1, mn] = lineCosts(rowClues[rI], cells, W, buf);
+    rowC0[rI] = c0;
+    rowC1[rI] = c1;
+    rowMin[rI] = mn;
+  };
+  const doCol = (cI: number) => {
+    for (let rI = 0; rI < H; rI++) cells[rI] = grid[rI * W + cI];
+    const [c0, c1, mn] = lineCosts(colClues[cI], cells, H, buf);
+    colC0[cI] = c0;
+    colC1[cI] = c1;
+    colMin[cI] = mn;
+  };
+  for (let rI = 0; rI < H; rI++) doRow(rI);
+  for (let cI = 0; cI < W; cI++) doCol(cI);
+  let cost = 0;
+  for (const v of rowMin) cost += v;
+  for (const v of colMin) cost += v;
+  const tabu = new Int32Array(W * H).fill(-1000000000);
+  let best = grid.slice();
+  let bestCost = cost;
+  let sinceImprove = 0;
+  for (let step = 0; step < maxSteps && cost > 0; step++) {
+    let bestDelta = Infinity;
+    const cand: number[] = [];
+    for (let rI = 0; rI < H; rI++)
+      for (let cI = 0; cI < W; cI++) {
+        if (rowMin[rI] === 0 && colMin[cI] === 0) continue;
+        const idx = rI * W + cI;
+        const v = grid[idx];
+        const rcV = v ? rowC1[rI][cI] : rowC0[rI][cI];
+        const rcO = v ? rowC0[rI][cI] : rowC1[rI][cI];
+        const ccV = v ? colC1[cI][rI] : colC0[cI][rI];
+        const ccO = v ? colC0[cI][rI] : colC1[cI][rI];
+        const delta =
+          Math.min(rcV + 1, rcO - 1) - rowMin[rI] +
+          (Math.min(ccV + 1, ccO - 1) - colMin[cI]);
+        if (step - tabu[idx] < 30 && cost + delta >= bestCost) continue;
+        if (delta < bestDelta) {
+          bestDelta = delta;
+          cand.length = 0;
+          cand.push(idx);
+        } else if (delta === bestDelta) cand.push(idx);
+      }
+    if (!cand.length) break;
+    const pick = cand[Math.floor(rand() * cand.length)];
+    const rI = Math.floor(pick / W);
+    const cI = pick % W;
+    const oldRow = rowMin[rI];
+    const oldCol = colMin[cI];
+    grid[pick] ^= 1;
+    tabu[pick] = step;
+    doRow(rI);
+    doCol(cI);
+    cost += rowMin[rI] - oldRow + (colMin[cI] - oldCol);
+    if (cost < bestCost) {
+      bestCost = cost;
+      best = grid.slice();
+      sinceImprove = 0;
+    } else if (++sinceImprove > 3000) break;
+  }
+  return best;
+}
+
+function solveLarge(
+  W: number,
+  H: number,
+  rowClues: number[][],
+  colClues: number[][],
+): Int8Array {
+  const maxK = Math.max(
+    ...rowClues.map((c) => c.length),
+    ...colClues.map((c) => c.length),
+  );
+  const buf = makeBPBuf(Math.max(W, H), maxK);
+  const belief = bpBelief(W, H, rowClues, colClues, buf);
+  const rounded = new Int8Array(W * H);
+  if (!belief) return rounded;
+  for (let i = 0; i < rounded.length; i++)
+    rounded[i] = belief[i] >= 0.5 ? 1 : 0;
+  const fixed = new Int8Array(W * H).fill(-1);
+  for (let i = 0; i < fixed.length; i++)
+    if (Math.abs(belief[i] - 0.5) > 0.49) fixed[i] = rounded[i];
+  const solved = exactSearchQ(W, H, rowClues, colClues, fixed, belief, 4000, buf);
+  if (solved) return solved;
+  return repairGrid(W, H, rowClues, colClues, rounded, 8000, buf);
+}
+
 function main(): void {
   const inputDir = process.argv[2] ?? "/input";
   const outputDir = process.argv[3] ?? "/output";
@@ -354,7 +837,10 @@ function main(): void {
       remaining,
       Math.max(30_000, area * (area <= 2500 ? 40 : 25)),
     );
-    const grid = solvePuzzle(p.W, p.H, p.rowClues, p.colClues, cap);
+    const grid =
+      area > 2500
+        ? solveLarge(p.W, p.H, p.rowClues, p.colClues)
+        : solvePuzzle(p.W, p.H, p.rowClues, p.colClues, cap);
     remaining -= cap;
     let out = "";
     for (let r = 0; r < p.H; r++) {
